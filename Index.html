@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Megacity</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:'Consolas','DejaVu Sans Mono','Menlo',monospace;color:#0ff}
+  #dot{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px;border-radius:50%;background:#0ff;box-shadow:0 0 8px #0ff;pointer-events:none}
+  #mode{position:fixed;left:12px;bottom:12px;font-size:13px;color:#0ff;opacity:.8;pointer-events:none}
+  #start{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000d;cursor:pointer;text-align:center;font-size:22px;line-height:1.8;text-shadow:0 0 12px #0ff;z-index:5}
+</style>
+</head>
+<body>
+<div id="dot"></div>
+<div id="mode"></div>
+<div id="start">CLICK TO START<br>WASD = move &nbsp; MOUSE = look &nbsp; SHIFT = run<br>1 / NUMPAD 1 / CAPS LOCK = fly mode (SPACE up, C down, WHEEL zoom)<br>MEGACITY - 28 x 28 blocks, one 700 m tower, rain, flying traffic<br>Fly up and land on any roof</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ---------- setup ----------
+const N = 14, P = 48, LIM = N * P + 150, FOG = 0x1b0b33;
+let sd = 11; const R = () => (sd = sd * 16807 % 2147483647) / 2147483647;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(FOG);
+scene.fog = new THREE.Fog(FOG, 60, 1500);
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.1, 4000);
+camera.rotation.order = "YXZ";
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+addEventListener("resize", () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+const cv = (w, h, fn, rep) => { const c = document.createElement("canvas"); c.width = w; c.height = h; fn(c.getContext("2d")); const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; if (rep) t.repeat.set(rep[0], rep[1]); return t; };
+
+// ---------- sky (dome, stars, moon follow the camera) ----------
+const sky = new THREE.Group(); scene.add(sky);
+sky.add(new THREE.Mesh(new THREE.SphereGeometry(3000, 24, 16), new THREE.MeshBasicMaterial({ fog: false, side: THREE.BackSide, depthWrite: false, map: cv(8, 512, g => { const gr = g.createLinearGradient(0, 0, 0, 512); gr.addColorStop(0, "#02010a"); gr.addColorStop(.35, "#0a0520"); gr.addColorStop(.5, "#1b0b33"); gr.addColorStop(1, "#1b0b33"); g.fillStyle = gr; g.fillRect(0, 0, 8, 512); }) })));
+{ const p = []; for (let i = 0; i < 700; i++) { const a = R() * 6.283, e = .08 + R() * 1.4; p.push(Math.cos(a) * Math.cos(e) * 2800, Math.sin(e) * 2800, Math.sin(a) * Math.cos(e) * 2800); }
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(p, 3)); sky.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0xffffff, size: 2, sizeAttenuation: false, fog: false })));
+  const m = new THREE.Mesh(new THREE.SphereGeometry(110, 20, 14), new THREE.MeshBasicMaterial({ color: 0xf4f0d0, fog: false })); m.position.set(-1500, 1000, -2000); sky.add(m); }
+
+// ---------- ground ----------
+{ const gt = cv(256, 256, g => {
+    g.fillStyle = "#07070f"; g.fillRect(0, 0, 256, 256); g.fillStyle = "#15152a"; g.fillRect(43, 43, 171, 171);
+    g.fillStyle = "#d8b040"; for (let i = 0; i < 256; i += 32) { g.fillRect(i, 0, 16, 3); g.fillRect(i, 253, 16, 3); g.fillRect(0, i, 3, 16); g.fillRect(253, i, 3, 16); }
+    for (let i = 0; i < 16; i++) { g.fillStyle = "hsla(" + [180, 320, 30, 270][i % 4] + ",100%,55%,.16)"; g.beginPath(); g.ellipse(R() * 256, R() < .5 ? R() * 40 : 216 + R() * 40, 8 + R() * 20, 4 + R() * 8, 0, 0, 6.283); g.fill(); } }, [56, 56]);
+  const gm = new THREE.Mesh(new THREE.PlaneGeometry(56 * P, 56 * P), new THREE.MeshBasicMaterial({ map: gt })); gm.rotation.x = -Math.PI / 2; scene.add(gm); }
+
+// ---------- buildings (all merged into 2 meshes) ----------
+const mk = () => ({ p: [], u: [], c: [], i: [] });
+const GB = mk(), GT = mk(), boxes = [], beacons = [], tall = [];
+function quad(g, a, b, c, d, uv, col) { const n = g.p.length / 3; g.p.push(...a, ...b, ...c, ...d); g.u.push(...uv); for (let k = 0; k < 4; k++) g.c.push(col.r, col.g, col.b); g.i.push(n, n + 1, n + 2, n, n + 2, n + 3); }
+function boxg(g, x, z, w, d, y0, y1, col, ox = 0, oy = 0) {
+  const x0 = x - w / 2, x1 = x + w / 2, z0 = z - d / 2, z1 = z + d / 2, v0 = oy + y0 / 32, v1 = oy + y1 / 32;
+  const S = (a, b, c, e, u) => quad(g, a, b, c, e, [ox, v0, ox + u, v0, ox + u, v1, ox, v1], col);
+  S([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], w / 32);
+  S([x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], w / 32);
+  S([x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], d / 32);
+  S([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], d / 32);
+  quad(g, [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], [.02, .02, .03, .02, .03, .03, .02, .03], col);
+}
+const HUES = [.5, .86, .08, .38, .62, .75];
+function addB(x, z, w, d, y0, h, hue, trim) {
+  boxg(GB, x, z, w, d, y0, y0 + h, new THREE.Color().setHSL(hue, .7, .75), R(), R());
+  boxes.push([x - w / 2, x + w / 2, z - d / 2, z + d / 2, y0 + h]);
+  if (trim) boxg(GT, x, z, w + .8, d + .8, y0 + h, y0 + h + .7, new THREE.Color().setHSL(hue, 1, .55));
+}
+// signs
+const TX = ["NOODLES 24H", "TAXI: 5 STARS ONLY", "ROBO BAR", "HOTEL 100 FLOORS", "PIZZA?", "VOID CORP", "SKY RAMEN", "LOST? ASK A DRONE", "BATTERIES", "KARAOKE", "MEGA MART", "NO PARKING (FLYING)"];
+const sm = TX.map((t, i) => { const c = new THREE.Color().setHSL(HUES[i % 6], 1, .6).getStyle();
+  return new THREE.MeshBasicMaterial({ transparent: true, map: cv(512, 128, g => { g.fillStyle = "#050510"; g.fillRect(0, 0, 512, 128); g.strokeStyle = c; g.lineWidth = 6; g.strokeRect(5, 5, 502, 122); g.shadowColor = c; g.shadowBlur = 18; g.fillStyle = "#fff"; g.font = "bold 36px Consolas,monospace"; g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(t, 256, 66); }) }); });
+const sgeo = new THREE.PlaneGeometry(11, 2.75);
+function sign(x, z, w, d, h) {
+  const k = Math.floor(R() * 4), y = 6 + R() * Math.min(h - 6, 45), m = new THREE.Mesh(sgeo, sm[Math.floor(R() * sm.length)]);
+  m.position.set(x + [0, 0, w / 2 + .15, -w / 2 - .15][k], y, z + [d / 2 + .15, -d / 2 - .15, 0, 0][k]); m.rotation.y = [0, Math.PI, Math.PI / 2, -Math.PI / 2][k]; scene.add(m);
+}
+// the mega tower in the middle
+(function () { const x = 24, z = 24;
+  [[32, 0, 330], [26, 330, 150], [19, 480, 100], [11, 580, 60]].forEach(t => addB(x, z, t[0], t[0], t[1], t[2], .5, 1));
+  [60, 160, 260, 360, 455, 540].forEach((y, k) => { const w = y < 330 ? 32 : y < 480 ? 26 : 19; boxg(GT, x, z, w + 1.6, w + 1.6, y, y + 1.6, new THREE.Color().setHSL(k % 2 ? .86 : .5, 1, .6)); });
+  boxg(GT, x, z, 1.2, 1.2, 640, 700, new THREE.Color(0xffffff)); beacons.push([x, 702, z]); tall.push([x, 640, z]); })();
+// the rest of the city
+for (let i = -N; i < N; i++) for (let j = -N; j < N; j++) {
+  if (!i && !j) continue;
+  const cx = (i + .5) * P, cz = (j + .5) * P, core = Math.max(0, 1 - Math.hypot(cx, cz) / (N * P * .9)), split = R() < .5, hue = HUES[Math.floor(R() * 6)];
+  const spots = split ? [[-8, -8], [8, -8], [-8, 8], [8, 8]] : [[0, 0]];
+  spots.forEach(s => {
+    if (split && R() < .08) return;
+    const w = split ? 12 + R() * 2 : 24 + R() * 7, d = split ? 12 + R() * 2 : 24 + R() * 7, x = cx + s[0], z = cz + s[1];
+    const h = 14 + Math.pow(R(), 1.6) * (45 + 360 * core) * (split ? .85 : 1.2);
+    addB(x, z, w, d, 0, h, hue, true);
+    if (h > 60 && R() < .45) addB(x, z, w * .6, d * .6, h, h * .3, hue, true);
+    if (R() < .3) boxg(GT, x, z, .6, .6, h, h + 14 + R() * 18, new THREE.Color().setHSL(hue, 1, .6));
+    if (R() < .35) boxg(GT, x + w / 2, z + d / 2, .7, .7, 0, h, new THREE.Color().setHSL(hue, 1, .55));
+    if (h > 150) { beacons.push([x, h + 2, z]); tall.push([x, h, z]); }
+    if (R() < .22) sign(x, z, w, d, h);
+  });
+}
+const build = (g, m) => { const geo = new THREE.BufferGeometry(); geo.setAttribute("position", new THREE.Float32BufferAttribute(g.p, 3)); geo.setAttribute("uv", new THREE.Float32BufferAttribute(g.u, 2)); geo.setAttribute("color", new THREE.Float32BufferAttribute(g.c, 3)); geo.setIndex(g.i); scene.add(new THREE.Mesh(geo, m)); };
+build(GB, new THREE.MeshBasicMaterial({ vertexColors: true, map: cv(256, 256, g => { g.fillStyle = "#04050c"; g.fillRect(0, 0, 256, 256); const L = ["#ffe9a8", "#a8f4ff", "#ffffff", "#ffc0e8", "#ffd080"]; for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) { g.fillStyle = R() < .42 ? L[Math.floor(R() * 5)] : "#0a1022"; g.fillRect(x * 32 + 6, y * 32 + 6, 20, 20); } }) }));
+build(GT, new THREE.MeshBasicMaterial({ vertexColors: true }));
+
+// red beacons on tall towers
+const bg = new THREE.BufferGeometry(); bg.setAttribute("position", new THREE.Float32BufferAttribute(beacons.flat(), 3));
+const bm = new THREE.PointsMaterial({ color: 0xff2020, size: 6, transparent: true }); scene.add(new THREE.Points(bg, bm));
+
+// searchlights
+const beams = []; { const geo = new THREE.CylinderGeometry(.5, 7, 450, 8, 1, true); geo.translate(0, 225, 0);
+  for (let i = 0; i < 7 && i < tall.length; i++) { const t = tall[Math.floor(i * tall.length / 7)], m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0xcfe8ff, transparent: true, opacity: .13, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })); m.position.set(t[0], t[1], t[2]); m.userData = [.25 + R() * .3, R() * 6, (R() < .5 ? 1 : -1) * (.2 + R() * .3)]; scene.add(m); beams.push(m); } }
+
+// ---------- flying traffic ----------
+const NC = 450, carM = new THREE.InstancedMesh(new THREE.BoxGeometry(3.6, .9, 1.5), new THREE.MeshBasicMaterial(), NC), cars = [], dm = new THREE.Object3D(), cc = new THREE.Color(), CL = N * P + 40;
+carM.frustumCulled = false; scene.add(carM);
+for (let i = 0; i < NC; i++) { const dir = R() < .5 ? 1 : -1; cars.push({ ax: R() < .5 ? 0 : 1, line: (Math.floor(R() * (2 * N + 1)) - N) * P + dir * 3.2, alt: 6 + R() * R() * 260, sp: 14 + R() * 26, s: (R() * 2 - 1) * CL, dir }); carM.setColorAt(i, cc.setHSL(HUES[Math.floor(R() * 6)], 1, .6)); }
+function updateCars(dt, t) {
+  cars.forEach((c, i) => { c.s += c.dir * c.sp * dt; if (Math.abs(c.s) > CL) c.s = -c.dir * CL; const y = c.alt + Math.sin(t * 2 + i) * .3;
+    if (c.ax) { dm.position.set(c.line, y, c.s); dm.rotation.y = Math.PI / 2; } else { dm.position.set(c.s, y, c.line); dm.rotation.y = 0; }
+    dm.updateMatrix(); carM.setMatrixAt(i, dm.matrix); });
+  carM.instanceMatrix.needsUpdate = true;
+}
+
+// ---------- rain ----------
+const NR = 2500, rp = new Float32Array(NR * 6), rd = [];
+for (let i = 0; i < NR; i++) rd.push([R() * 120 - 60, R() * 100, R() * 120 - 60]);
+const rg = new THREE.BufferGeometry(); rg.setAttribute("position", new THREE.BufferAttribute(rp, 3));
+const rain = new THREE.LineSegments(rg, new THREE.LineBasicMaterial({ color: 0x8fa0ff, transparent: true, opacity: .35 })); rain.frustumCulled = false; scene.add(rain);
+function updateWorld(dt, t) {
+  sky.position.copy(camera.position);
+  rd.forEach((d, i) => { const px = camera.position.x + d[0], py = camera.position.y - 40 + ((d[1] - t * 70) % 100 + 100) % 100, pz = camera.position.z + d[2];
+    rp.set([px, py, pz, px + .3, py + 2.2, pz], i * 6); });
+  rg.attributes.position.needsUpdate = true;
+  updateCars(dt, t);
+  beams.forEach(b => { b.rotation.y = t * b.userData[2] + b.userData[1]; b.rotation.x = .35 + .15 * Math.sin(t * b.userData[0] + b.userData[1]); });
+  bm.opacity = Math.sin(t * 3) > -.2 ? 1 : .15;
+  sm.forEach((m, i) => { m.opacity = (i % 3 === 0 && Math.sin(t * 7 + i * 13) * Math.sin(t * 3.1 + i) > .9) ? .25 : 1; });
+}
+
+// ---------- collision ----------
+const RAD = .6;
+const hit = (x, z, y0) => { for (const b of boxes) if (b[4] > y0 && x > b[0] - RAD && x < b[1] + RAD && z > b[2] - RAD && z < b[3] + RAD) return true; return false; };
+const groundY = (x, z) => { let g = 0; for (const b of boxes) if (x > b[0] && x < b[1] && z > b[2] && z < b[3] && b[4] > g) g = b[4]; return g; };
+
+// ---------- start position ----------
+camera.position.set(0, 1.7, 80); camera.rotation.y = -.4; camera.rotation.x = .55;
+
+// ---------- keyboard ----------
+const keys = {};
+let fly = false; const saved = new THREE.Vector3();
+const modeEl = document.getElementById("mode");
+const FLYTXT = "FLY MODE: WASD move toward where you look, SPACE up, C down, WHEEL zoom, 1 / Numpad 1 / Caps Lock = back to street";
+const toggleFly = () => {
+  fly = !fly; vel.set(0, 0, 0);
+  if (fly) saved.copy(camera.position);
+  else { camera.position.copy(saved); camera.fov = 75; camera.updateProjectionMatrix(); }
+  modeEl.textContent = fly ? FLYTXT : "";
+};
+let lastCaps = false;
+const capsEvent = ev => {
+  if (ev.code !== "CapsLock" || !ev.getModifierState) return;
+  const now = ev.getModifierState("CapsLock");
+  if (now !== lastCaps) { lastCaps = now; toggleFly(); }
+};
+addEventListener("keydown", ev => {
+  keys[ev.code] = true;
+  if ((ev.code === "Numpad1" || ev.code === "Digit1") && !ev.repeat) toggleFly();
+  if (ev.code === "CapsLock") capsEvent(ev);
+  else if (ev.getModifierState) lastCaps = ev.getModifierState("CapsLock");
+});
+addEventListener("wheel", ev => { if (!fly) return; camera.fov = Math.max(12, Math.min(90, camera.fov + ev.deltaY * 0.03)); camera.updateProjectionMatrix(); }, { passive: true });
+addEventListener("keyup", ev => { keys[ev.code] = false; if (ev.code === "CapsLock") capsEvent(ev); });
+
+// ---------- pointer lock / look ----------
+const start = document.getElementById("start");
+const lock = () => { try { const p = renderer.domElement.requestPointerLock(); if (p && p.catch) p.catch(() => {}); } catch (e) {} };
+start.onclick = () => lock();
+renderer.domElement.addEventListener("mousedown", ev => { if (ev.button === 0 && !document.pointerLockElement) lock(); });
+document.addEventListener("pointerlockchange", () => { if (document.pointerLockElement) start.style.display = "none"; });
+document.addEventListener("mousedown", ev => { if (ev.button === 2 && document.pointerLockElement) document.exitPointerLock(); });
+addEventListener("contextmenu", ev => ev.preventDefault());
+addEventListener("mousemove", ev => {
+  if (!document.pointerLockElement) return;
+  camera.rotation.y -= ev.movementX * 0.0022;
+  camera.rotation.x = Math.max(-1.45, Math.min(1.45, camera.rotation.x - ev.movementY * 0.0022));
+});
+
+// ---------- loop ----------
+const vel = new THREE.Vector3(), clock = new THREE.Clock();
+function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(clock.getDelta(), 0.05), t = clock.elapsedTime;
+  const speed = keys.ShiftLeft ? (fly ? 1600 : 126) : (fly ? 450 : 54);
+  const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0), s = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+  const yaw = camera.rotation.y, pit = fly ? camera.rotation.x : 0, cp = Math.cos(pit);
+  const u = fly ? (keys.Space ? 1 : 0) - (keys.KeyC ? 1 : 0) : 0;
+  vel.x += (-Math.sin(yaw) * cp * f + Math.cos(yaw) * s) * speed * dt;
+  vel.z += (-Math.cos(yaw) * cp * f - Math.sin(yaw) * s) * speed * dt;
+  vel.y += (Math.sin(pit) * f + u) * speed * dt;
+  vel.multiplyScalar(1 - Math.min(1, 9 * dt));
+  const p = camera.position, nx = p.x + vel.x * dt, nz = p.z + vel.z * dt, y0 = fly ? p.y - .45 : 1;
+  if (!hit(nx, p.z, y0)) p.x = nx;
+  if (!hit(p.x, nz, y0)) p.z = nz;
+  p.x = Math.max(-LIM, Math.min(LIM, p.x)); p.z = Math.max(-LIM, Math.min(LIM, p.z));
+  if (fly) { p.y = Math.max(groundY(p.x, p.z) + .5, Math.min(900, p.y + vel.y * dt)); modeEl.textContent = FLYTXT + "  |  ALT " + Math.round(p.y) + " m"; }
+  else p.y = 1.7 + Math.sin(performance.now() * 0.012) * 0.03 * Math.min(1, Math.hypot(vel.x, vel.z) / 4);
+  updateWorld(dt, t);
+  renderer.render(scene, camera);
+}
+loop();
+</script>
+</body>
+</html>
